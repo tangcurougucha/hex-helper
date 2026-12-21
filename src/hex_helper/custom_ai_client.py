@@ -20,6 +20,7 @@ from pathlib import Path
 import re
 import sys
 import time
+import urllib.request
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -280,10 +281,30 @@ class CustomAiResult:
         return asdict(self)
 
 
+def _system_proxy_url() -> str:
+    """Windows system proxy (registry) / env proxy, via urllib.getproxies().
+
+    httpx trust_env only reads HTTP(S)_PROXY env vars; it does NOT read the
+    Windows Internet Settings proxy that Clash/v2rayN "system proxy" sets,
+    so requests silently went direct and timed out for proxied users.
+    """
+    try:
+        proxies = urllib.request.getproxies()
+    except Exception as exc:
+        logger.debug("getproxies failed: %s", exc)
+        return ""
+    for scheme in ("https", "http", "all"):
+        value = str(proxies.get(scheme) or "").strip()
+        if value:
+            return value if "://" in value else f"http://{value}"
+    return ""
+
+
 def _make_client(timeout: float, proxy_url: str | None, transport: Any | None) -> httpx.Client:
     kwargs: dict[str, Any] = {"timeout": timeout, "trust_env": True, "follow_redirects": True}
-    if proxy_url:
-        kwargs["proxy"] = proxy_url
+    effective_proxy = proxy_url or ("" if transport is not None else _system_proxy_url())
+    if effective_proxy:
+        kwargs["proxy"] = effective_proxy
     if transport is not None:
         kwargs["transport"] = transport
     return httpx.Client(**kwargs)
@@ -349,7 +370,7 @@ def test_connection(
             cfg,
             model=model,
             messages=[{"role": "user", "content": "ping, reply with {}"}],
-            timeout=cfg.timeout_pick,
+            timeout=max(cfg.timeout_pick, 30.0),
             max_tokens=64,
             proxy_url=proxy_url,
             transport=transport,

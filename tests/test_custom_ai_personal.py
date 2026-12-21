@@ -244,3 +244,34 @@ def test_frozen_config_path_reads_existing_exe_dir_config(tmp_path, monkeypatch)
     monkeypatch.setattr(sys, "executable", str(exe_dir / "HexHelper.exe"))
     assert custom_ai_client.resolve_custom_ai_config_path() == exe_dir / "custom_ai_config.json"
     assert load_custom_ai_config().base_url == "https://portable.example.com/v1"
+
+
+def test_system_proxy_from_getproxies(monkeypatch):
+    monkeypatch.setattr(
+        custom_ai_client.urllib.request,
+        "getproxies",
+        lambda: {"https": "127.0.0.1:7890", "http": "127.0.0.1:7890"},
+    )
+    assert custom_ai_client._system_proxy_url() == "http://127.0.0.1:7890"
+    monkeypatch.setattr(custom_ai_client.urllib.request, "getproxies", lambda: {})
+    assert custom_ai_client._system_proxy_url() == ""
+
+
+def test_connection_timeout_not_capped_by_pick_timeout(monkeypatch):
+    seen = {}
+    real_post = custom_ai_client._post_chat
+
+    def fake_post(cfg, **kwargs):
+        seen.update(kwargs)
+        return real_post(
+            cfg,
+            transport=_transport(
+                lambda r: httpx.Response(200, json={"choices": [{"message": {"content": "{}"}}]})
+            ),
+            **{k: v for k, v in kwargs.items() if k != "transport"},
+        )
+
+    monkeypatch.setattr(custom_ai_client, "_post_chat", fake_post)
+    result = check_connection(_cfg(timeout_pick=5.0))
+    assert result.ok
+    assert seen["timeout"] >= 30.0
