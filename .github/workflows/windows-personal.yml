@@ -1,0 +1,41 @@
+name: Windows personal build
+
+# Personal-edition build only. Run manually from your own fork;
+# never push this branch to the upstream lanyard724/hex-helper repo.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version string for artifact names"
+        default: "1.5.8-personal"
+        required: true
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install . pyinstaller
+      - name: Run personal-edition tests
+        run: python -m pytest tests/test_custom_ai_personal.py tests/test_config.py tests/test_scoring.py -q
+      - name: Build portable zip + setup exe (dev edition = personal gates off)
+        run: >-
+          python scripts/build_windows_release.py
+          --version "${{ inputs.version }}"
+          --edition dev
+          --build-setup-exe
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: HexHelper-personal-${{ inputs.version }}
+          path: |
+            dist/*_portable.zip
+            dist/HexHelper_Setup_*_win64.exe
+            dist/release_manifest.json
+          if-no-files-found: error
