@@ -24,6 +24,12 @@ def cache_dir() -> Path:
 
 
 def main() -> int:
+    # CI Windows console defaults to cp1252; sync progress messages are Chinese.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     from hex_helper.data.aramhex_sync import AramHexSyncer
     from hex_helper.data.static_assets import StaticAssetsManager
 
