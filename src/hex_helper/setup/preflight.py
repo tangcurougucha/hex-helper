@@ -13,7 +13,7 @@ from typing import Any
 
 from hex_helper.config import AppConfig
 from hex_helper.data.locale_pack import desired_ocr_language_tag, normalize_client_locale
-from hex_helper.edition import APP_VERSION, is_commercial_edition
+from hex_helper.edition import APP_VERSION, commercial_gates_enabled
 from hex_helper.game.lol_locator import LolInstallInfo, detect_primary_lol_install
 
 try:
@@ -56,7 +56,7 @@ class PreflightReport:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "edition": "commercial" if is_commercial_edition() else "dev",
+            "edition": "commercial" if commercial_gates_enabled() else "dev",
             "version": APP_VERSION,
             "all_critical_ok": self.all_critical_ok,
             "lol_install_dir": str(self.lol_install.install_dir) if self.lol_install else "",

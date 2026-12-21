@@ -12,8 +12,11 @@ def _cleanup_qt_top_level_widgets() -> Iterator[None]:
     """Stop active timers/animations and close orphaned top-level Qt widgets after each test."""
     yield
 
-    from PySide6.QtCore import QAbstractAnimation, QEvent, QTimer
-    from PySide6.QtWidgets import QApplication
+    try:
+        from PySide6.QtCore import QAbstractAnimation, QEvent, QTimer
+        from PySide6.QtWidgets import QApplication
+    except ImportError:
+        return  # headless env without Qt libs: nothing to clean up
 
     app = QApplication.instance()
     if app is None:

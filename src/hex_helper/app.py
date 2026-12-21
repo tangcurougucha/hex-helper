@@ -58,7 +58,16 @@ from hex_helper.data.locale_pack import (
 from hex_helper.data.special_builds import get_special_augment_db
 from hex_helper.data.static_assets import StaticAssetsManager
 from hex_helper.data.store import DataStore
-from hex_helper.edition import APP_VERSION, is_commercial_edition, is_devlab_allowed
+from hex_helper.custom_ai_client import (
+    CustomAiCallStats,
+    CustomAiCoachWorker,
+    CustomAiConfig,
+    load_custom_ai_config,
+    chat_json as custom_ai_chat_json,
+    save_custom_ai_config,
+    test_connection as custom_ai_test_connection,
+)
+from hex_helper.edition import APP_VERSION, commercial_gates_enabled, is_devlab_allowed, is_personal_custom_ai_edition
 from hex_helper.setup.preflight import check_locale_ocr_readiness, extract_bundled_seed_cache
 
 if TYPE_CHECKING:
@@ -1244,7 +1253,7 @@ class HexHelperController:
         devlab_debug_log: bool | None = None,
     ) -> None:
         self.qt_app = qt_app
-        self._commercial = is_commercial_edition()
+        self._commercial = commercial_gates_enabled()
         self.data_dir = get_app_data_dir()
         self.log_ring = install_match_log_handler(data_dir=self.data_dir)
         self.cfg: AppConfig = load_config()
@@ -1418,6 +1427,9 @@ class HexHelperController:
         self._gemini_client = None
         self.gemini_coach = None
         self.bridge = None
+        # Personal edition: user-owned OpenAI-compatible AI (custom_ai_config.json)
+        self.custom_ai_cfg: CustomAiConfig = load_custom_ai_config()
+        self.custom_ai_coach: CustomAiCoachWorker | None = None
         self._wallet_heartbeat_timer: QTimer | None = None
         self._wallet_retry_timer: QTimer | None = None
         self._wallet_retry_backoff_s: int = 8
@@ -1444,18 +1456,32 @@ class HexHelperController:
                 on_error=lambda rid, err: self.ui_invoker.invoke.emit(lambda r=rid, e=err: self._on_cloud_error(r, e)),
             )
         else:
-            from hex_helper.bridge.agent_bridge import AgentBridgeServer
-            from hex_helper.coach.gemini_coach import GeminiCoachClient, GeminiCoachWorker
+            # Frozen personal builds exclude bridge/google.genai (see spec);
+            # custom AI is the primary path, so these stay optional.
+            try:
+                from hex_helper.bridge.agent_bridge import AgentBridgeServer
+            except ImportError as exc:
+                logger.info("agent bridge unavailable in this build: %s", exc)
+                AgentBridgeServer = None  # type: ignore[assignment]
+            try:
+                from hex_helper.coach.gemini_coach import GeminiCoachClient, GeminiCoachWorker
+            except ImportError as exc:
+                logger.info("gemini coach unavailable in this build: %s", exc)
+                GeminiCoachClient = GeminiCoachWorker = None  # type: ignore[assignment]
 
-            self._gemini_client = GeminiCoachClient()
-            self.gemini_coach = GeminiCoachWorker(
-                on_advice=lambda adv, st: self.ui_invoker.invoke.emit(lambda a=adv, s=st: self._on_gemini_advice(a, s)),
-                on_error=lambda rid, err: self.ui_invoker.invoke.emit(lambda r=rid, e=err: self._on_gemini_error(r, e)),
-                on_superseded=lambda req, st: self.ui_invoker.invoke.emit(
-                    lambda r=req, s=st: self._on_gemini_coach_superseded(r, s)
-                ),
-                client=self._gemini_client,
-                max_workers=2,
+            self._gemini_client = GeminiCoachClient() if GeminiCoachClient is not None else None
+            self.gemini_coach = (
+                GeminiCoachWorker(
+                    on_advice=lambda adv, st: self.ui_invoker.invoke.emit(lambda a=adv, s=st: self._on_gemini_advice(a, s)),
+                    on_error=lambda rid, err: self.ui_invoker.invoke.emit(lambda r=rid, e=err: self._on_gemini_error(r, e)),
+                    on_superseded=lambda req, st: self.ui_invoker.invoke.emit(
+                        lambda r=req, s=st: self._on_gemini_coach_superseded(r, s)
+                    ),
+                    client=self._gemini_client,
+                    max_workers=2,
+                )
+                if GeminiCoachWorker is not None
+                else None
             )
             self.bridge = AgentBridgeServer(
                 bridge_dir=self.data_dir / "bridge",
@@ -1464,7 +1490,13 @@ class HexHelperController:
                 on_online_changed=lambda ok: self.ui_invoker.invoke.emit(lambda: self._on_coach_online(ok)),
                 dev_events_provider=(self._devlab.get_recent_events if self._devlab_active else None),
                 dev_vision_provider=(self._devlab.get_recent_vision_traces if self._devlab_active else None),
-            )
+            ) if AgentBridgeServer is not None else None
+
+        self.custom_ai_coach = CustomAiCoachWorker(
+            on_advice=lambda adv, st: self.ui_invoker.invoke.emit(lambda a=adv, s=st: self._on_custom_ai_advice(a, s)),
+            on_error=lambda rid, err: self.ui_invoker.invoke.emit(lambda r=rid, e=err: self._on_custom_ai_error(r, e)),
+            max_workers=2,
+        )
 
         self._latest_advice: CoachAdvicePayload | None = None
         self._latest_picker_advice: CoachAdvicePayload | None = None
@@ -1653,6 +1685,9 @@ class HexHelperController:
             on_open_calibration=self.open_calibrator,
             on_test_coach=lambda: self.trigger_coach_request("manual_f6"),
             on_test_gemini=self._on_test_gemini_connection,
+            custom_ai_cfg=self.custom_ai_cfg,
+            on_test_custom_ai=self._on_test_custom_ai,
+            on_save_custom_ai=self._on_save_custom_ai,
             on_toggle_drawer=self._toggle_drawer_from_lookup,
             on_toggle_combo=self._toggle_combo_from_lookup,
             on_switch_dataset=self._on_switch_dataset,
@@ -3422,6 +3457,12 @@ class HexHelperController:
                 self._last_drawer_refresh_sig = None
                 logger.info("Round-1 augment acquired at 0 complete items -> allow_plan_overhaul=True (aug=%s)", aug_id)
 
+    def _is_custom_ai_active(self) -> bool:
+        if self.cfg.coach_mode == "off":
+            return False
+        cfg = getattr(self, "custom_ai_cfg", None)
+        return bool(cfg is not None and cfg.is_configured())
+
     def _is_direct_gemini_active(self) -> bool:
         if self._commercial:
             return False
@@ -3441,6 +3482,8 @@ class HexHelperController:
     def _is_any_coach_online(self) -> bool:
         if self.cfg.coach_mode == "off":
             return False
+        if self._is_custom_ai_active():
+            return True
         if self._commercial:
             return self._is_cloud_coach_ready()
         if self._is_direct_gemini_active():
@@ -3626,7 +3669,21 @@ class HexHelperController:
             self._compute_and_broadcast_core_lifecycle()
             return
 
-        if self._is_direct_gemini_active():
+        if self._is_custom_ai_active():
+            fast_m = self.custom_ai_cfg.fast_model or self.custom_ai_cfg.smart_model
+            smart_m = self.custom_ai_cfg.smart_model or self.custom_ai_cfg.fast_model
+            self.edge_drawer.set_ai_cutoff(False, balance_credits=None)
+            self.edge_drawer.set_coach_online(
+                True,
+                label=f"● 自定义AI · {fast_m}",
+                ready_hint=f"自定义 AI 已就绪（快 {fast_m} / 强 {smart_m}）· 选牌/阵亡/F6 自动推演 · 无登录无积分",
+            )
+            self.lookup_window.set_coach_online(
+                True,
+                badge_text="● 自定义 AI 已就绪",
+                banner_text=f"自定义 AI API · 快 {fast_m} / 强 {smart_m} · 本地评分回退已启用",
+            )
+        elif self._is_direct_gemini_active():
             short_m = self.cfg.gemini_model.replace("gemini-", "G")
             lvl_desc = (
                 f"自适应(最高 {self.cfg.gemini_thinking_level})"
@@ -4312,6 +4369,11 @@ class HexHelperController:
                 self._compute_and_broadcast_core_lifecycle()
 
     def open_login_dialog(self, initial_mode: str | None = None) -> None:
+        if is_personal_custom_ai_edition():
+            # Personal edition: no login; route any residual CTA to AI settings.
+            self._show_lookup()
+            self.lookup_window._switch_page(3, force=True)
+            return
         if not self._commercial or self.cloud_client is None:
             return
         from hex_helper.ui.account_dialogs import LoginRegisterDialog, SignupBonusDialog
@@ -4353,6 +4415,10 @@ class HexHelperController:
         self._on_cloud_cutoff("NOT_LOGGED_IN", "已退出登录，请重新登录以使用云端 AI", {})
 
     def open_recharge_dialog(self) -> None:
+        if is_personal_custom_ai_edition():
+            self._show_lookup()
+            self.lookup_window._switch_page(3, force=True)
+            return
         if not self._commercial or self.cloud_client is None:
             return
         if not self.cloud_client.is_logged_in:
@@ -4436,17 +4502,29 @@ class HexHelperController:
         return self.data_dir / "app_install"
 
     def _check_updates_on_startup(self) -> None:
+        if is_personal_custom_ai_edition():
+            # Personal edition: never auto-pull code updates over local changes.
+            logger.info("自动更新已禁用（个人版，防止热更新覆盖本地改动）；数据表同步不受影响")
+            return
         if not self._commercial or self._stop_event.is_set():
             return
         self._run_update_check(silent=True)
 
     def _on_check_update_clicked(self) -> None:
+        if is_personal_custom_ai_edition():
+            self.lookup_window.set_update_status(
+                "个人版已禁用自动/增量代码更新，防止覆盖本地改动；如需更新请手动 git 拉取并合并"
+            )
+            return
         if not self._commercial:
             return
         self.lookup_window.set_update_status("⏳ 正在检查版本更新...")
         self._run_update_check(silent=False)
 
     def _run_update_check(self, *, silent: bool) -> None:
+        if is_personal_custom_ai_edition():
+            logger.info("更新检查已禁用（个人版，防止热更新覆盖本地改动）")
+            return
         if self._stop_event.is_set():
             return
         if self._update_check_in_flight:
@@ -4512,6 +4590,9 @@ class HexHelperController:
         self.lookup_window.set_update_status(f"检查更新失败：{err}", is_error=True)
 
     def _prompt_update_dialog(self, info: UpdateInfo) -> None:
+        if is_personal_custom_ai_edition():
+            logger.info("更新弹窗已禁用（个人版，防止热更新覆盖本地改动）")
+            return
         if self._stop_event.is_set() or self._update_prompt_open:
             return
         self._update_prompt_open = True
@@ -4576,6 +4657,55 @@ class HexHelperController:
         self.edge_drawer.set_coach_error(err)
         self.lookup_window.set_test_connection_result(False, err)
         self._refresh_diagnostics()
+
+    def _on_custom_ai_advice(self, advice: CoachAdvicePayload, stats: CustomAiCallStats) -> None:
+        self._on_coach_advice(advice, latency_ms=stats.latency_ms, stats=stats)
+        self._refresh_diagnostics()
+
+    def _on_custom_ai_error(self, request_id: str, err: str) -> None:
+        if self._is_stale_coach_reply(request_id):
+            return
+        # Local debiased scoring/builds were already rendered independently;
+        # only surface the real reason as a lightweight fallback hint.
+        hint = f"AI 已切回本地：{err}"
+        logger.warning("custom AI degraded to local: %s", err)
+        self.edge_drawer.set_coach_error(hint)
+        if self.sm.state == GameState.AUGMENT_PICKING and self.sm.active_cards and not self._overlays_hidden_by_user:
+            self._render_augment_badges(self.sm.active_cards)
+        self._refresh_diagnostics()
+
+    def _on_test_custom_ai(self, cfg: CustomAiConfig) -> None:
+        """Settings-page test button: HTTP on a background thread, Qt signal back."""
+        self.custom_ai_cfg = cfg
+        try:
+            save_custom_ai_config(cfg)
+        except Exception as exc:
+            self.lookup_window.set_custom_ai_test_result(False, f"保存 custom_ai_config.json 失败：{type(exc).__name__}: {exc}")
+            return
+
+        def worker() -> None:
+            result = custom_ai_test_connection(cfg)
+            if result.ok:
+                msg = f"✓ 连通成功：{result.model} · {result.latency_ms}ms (HTTP {result.status_code})"
+            else:
+                msg = f"✗ 连通失败：{result.error}"
+            self.ui_invoker.invoke.emit(lambda m=msg, ok=result.ok: self._apply_custom_ai_test_result(ok, m))
+
+        threading.Thread(target=worker, name="HexCustomAiTest", daemon=True).start()
+
+    def _apply_custom_ai_test_result(self, ok: bool, message: str) -> None:
+        self.lookup_window.set_custom_ai_test_result(ok, message)
+        self._refresh_coach_online_ui()
+
+    def _on_save_custom_ai(self, cfg: CustomAiConfig) -> None:
+        self.custom_ai_cfg = cfg
+        try:
+            save_custom_ai_config(cfg)
+        except Exception as exc:
+            logger.warning("save custom_ai_config.json failed: %s", exc)
+            self.lookup_window.set_custom_ai_test_result(False, f"保存失败：{type(exc).__name__}: {exc}")
+            return
+        self._refresh_coach_online_ui()
 
     def _on_gemini_coach_superseded(self, req: CoachRequestPayload, stats: GeminiCallStats) -> None:
         """Record superseded/cancelled in-flight Gemini calls (with real token usage) in DevLab."""
@@ -7431,6 +7561,56 @@ class HexHelperController:
 
         threading.Thread(target=_worker, name="HexRecapIconHydrate", daemon=True).start()
 
+    def _request_custom_ai_recap_review(self, recap: MatchRecapData, summary: str) -> None:
+        """Post-match review via smart_model (scene=review), background thread only.
+
+        Failure is non-fatal: the 4 recap card templates are already rendered
+        from local data; we only log/show the real error.
+        """
+        if not self._is_custom_ai_active():
+            return
+        cfg = self.custom_ai_cfg
+        payload = {
+            "hero": recap.hero_name,
+            "won": recap.won,
+            "kda": recap.kda,
+            "duration_s": recap.duration_s,
+            "augments": [name for name, _rarity in recap.augments],
+            "items": [name for name, _icon in recap.item_entries],
+            "combo_title": recap.combo_title,
+            "damage_share": recap.damage_share,
+            "kill_participation": recap.kill_participation,
+            "rating_grade": recap.rating_grade,
+            "summary": summary,
+        }
+        messages = [
+            {
+                "role": "system",
+                "content": "你是LOL海克斯大乱斗赛后复盘参谋。仅据输入点评，禁编造。仅输出合法JSON，禁Markdown："
+                '{"review":"<=60字总评","highlights":["<=20字"],"improvements":["<=20字"]}',
+            },
+            {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+        ]
+
+        def worker() -> None:
+            result = custom_ai_chat_json(cfg, "review", messages)
+            if result.ok:
+                review = str(result.data.get("review") or "").strip()
+                msg = f"自定义AI战报点评（{result.model} · {result.latency_ms}ms）：{review}"
+                logger.info(msg)
+                self.ui_invoker.invoke.emit(
+                    lambda m=msg: self.lookup_window.set_custom_ai_test_result(True, m)
+                )
+            else:
+                logger.warning("custom AI recap review degraded to local recap: %s", result.error)
+                self.ui_invoker.invoke.emit(
+                    lambda e=result.error: self.lookup_window.set_custom_ai_test_result(
+                        False, f"战报点评已切回本地战报卡：{e}"
+                    )
+                )
+
+        threading.Thread(target=worker, name="HexCustomAiRecap", daemon=True).start()
+
     def _capture_post_match_recap(
         self,
         won: int = -1,
@@ -7473,6 +7653,7 @@ class HexHelperController:
         self._hydrate_recap_icons_async(recap, entry_id=self._active_recap_entry_id)
         summary = self._format_recap_summary(recap)
         self.lookup_window.set_recap_available(True, summary)
+        self._request_custom_ai_recap_review(recap, summary)
         if self._active_recap_dialog is not None:
             try:
                 self._active_recap_dialog.set_history_entries(
@@ -11689,7 +11870,21 @@ class HexHelperController:
                 disp_map.pop(next(iter(disp_map)), None)
 
         dispatched = False
-        if self._commercial:
+        if self._is_custom_ai_active() and self.custom_ai_coach is not None:
+            model_lbl = (
+                self.custom_ai_cfg.fast_model
+                if reason == "augment_picking"
+                else (self.custom_ai_cfg.smart_model or self.custom_ai_cfg.fast_model)
+            )
+            if reason != "pre_death_warmup" or self._latest_advice is None:
+                self.edge_drawer.set_coach_pending(True, pending_label=f"⏳ 自定义AI {model_lbl} 推演中…")
+            _register_dispatched_id()
+            self.custom_ai_coach.submit(req, self.store, self.custom_ai_cfg)
+            dispatched = True
+        elif getattr(self, "custom_ai_cfg", None) is not None and self.custom_ai_cfg.enabled and not self.custom_ai_cfg.is_configured():
+            # Enabled but incomplete: truthful hint, local scoring keeps rendering.
+            self.edge_drawer.set_coach_error("自定义 AI 未配置完整（Base URL/模型），已切回本地评分")
+        elif self._commercial:
             if self.cfg.coach_mode == "off":
                 return req
             if self.cloud_client is None or not self.cloud_client.is_logged_in:
@@ -11981,6 +12176,8 @@ class HexHelperController:
         self.static_assets.close()
         if self.gemini_coach is not None:
             self.gemini_coach.stop()
+        if getattr(self, "custom_ai_coach", None) is not None:
+            self.custom_ai_coach.stop()
         if self.bridge is not None:
             self.bridge.stop()
         if getattr(self, "_vision_worker", None) is not None:

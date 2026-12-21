@@ -41,6 +41,25 @@ def is_commercial_edition() -> bool:
     return os.environ.get("HEX_EDITION", _COMPILED_EDITION).strip().lower() == "commercial"
 
 
+def is_personal_custom_ai_edition() -> bool:
+    """Personal self-use build: custom OpenAI-compatible AI, no login/credits.
+
+    Default ON in this branch. Set HEX_PERSONAL_CUSTOM_AI=0 to restore the
+    original commercial login/credit/update gates for comparison.
+    """
+    return os.environ.get("HEX_PERSONAL_CUSTOM_AI", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def commercial_gates_enabled() -> bool:
+    """True only when commercial login/credit/forced-update gates should apply."""
+    return is_commercial_edition() and not is_personal_custom_ai_edition()
+
+
 def is_devlab_allowed() -> bool:
     """Return True only in local non-commercial development/devlab environments."""
     compiled = _COMPILED_EDITION.strip().lower()

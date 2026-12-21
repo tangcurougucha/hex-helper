@@ -72,7 +72,8 @@ from hex_helper.data.locale_pack import (
 from hex_helper.data.provider import DatasetDescriptor
 from hex_helper.data.special_builds import SpecialAugmentBuild, get_special_augment_db
 from hex_helper.data.store import DataStore
-from hex_helper.edition import APP_VERSION, is_commercial_edition
+from hex_helper.custom_ai_client import CustomAiConfig, load_custom_ai_config
+from hex_helper.edition import APP_VERSION, commercial_gates_enabled
 from hex_helper.game.lol_locator import clear_locator_cache, detect_primary_lol_install, validate_lol_install_dir
 from hex_helper.setup.preflight import check_locale_ocr_readiness, trigger_install_ocr_pack
 from hex_helper.scoring.build_synergy import normalize_item_id
@@ -340,6 +341,9 @@ class LookupWindow(QWidget):
         on_open_calibration: Callable[[], None] | None = None,
         on_test_coach: Callable[[], None] | None = None,
         on_test_gemini: Callable[[AppConfig], None] | None = None,
+        custom_ai_cfg: CustomAiConfig | None = None,
+        on_test_custom_ai: Callable[[CustomAiConfig], None] | None = None,
+        on_save_custom_ai: Callable[[CustomAiConfig], None] | None = None,
         on_toggle_drawer: Callable[[], None] | None = None,
         on_toggle_combo: Callable[[], None] | None = None,
         on_switch_dataset: Callable[[str, str, str], None] | None = None,
@@ -370,13 +374,16 @@ class LookupWindow(QWidget):
         super().__init__()
         init_hextech_fonts()
         self._cfg = cfg
-        self._commercial = is_commercial_edition()
+        self._commercial = commercial_gates_enabled()
         self._devlab_active = bool(devlab_active and not self._commercial)
         self._on_save_settings = on_save_settings
         self._on_sync_now = on_sync_now
         self._on_open_calibration = on_open_calibration
         self._on_test_coach = on_test_coach
         self._on_test_gemini = on_test_gemini
+        self._custom_ai_cfg = custom_ai_cfg or load_custom_ai_config()
+        self._on_test_custom_ai = on_test_custom_ai
+        self._on_save_custom_ai = on_save_custom_ai
         self._on_toggle_drawer = on_toggle_drawer
         self._on_toggle_combo = on_toggle_combo
         self._on_switch_dataset = on_switch_dataset
@@ -457,6 +464,17 @@ class LookupWindow(QWidget):
         self.toggle_gemini_form_btn = None
         self.gemini_conn_status_lbl = None
         self.proxy_edit = None
+        # Personal custom-AI settings widgets (built on the settings page)
+        self.custom_ai_enabled_chk = None
+        self.custom_ai_base_url_edit = None
+        self.custom_ai_key_edit = None
+        self.custom_ai_key_toggle_btn = None
+        self.custom_ai_fast_model_edit = None
+        self.custom_ai_smart_model_edit = None
+        self.custom_ai_timeout_pick_edit = None
+        self.custom_ai_timeout_review_edit = None
+        self.custom_ai_test_btn = None
+        self.custom_ai_status_lbl = None
 
         # Commercial-only references
         self.account_card = None
@@ -2290,6 +2308,8 @@ class LookupWindow(QWidget):
 
     def set_update_status(self, text: str, *, is_error: bool = False) -> None:
         if not self._commercial or not hasattr(self, "update_status_lbl"):
+            if text:
+                self.set_custom_ai_test_result(not is_error, text)
             return
         if not text:
             self.update_status_lbl.hide()
@@ -2382,6 +2402,150 @@ class LookupWindow(QWidget):
             rl.addWidget(b_lbl)
             self.coach_history_lay.addWidget(row)
         self.coach_history_lay.addStretch(1)
+
+
+    def _build_custom_ai_card(self) -> QWidget:
+        """Personal edition: custom OpenAI-compatible AI API settings block."""
+        cfg = self._custom_ai_cfg
+        card = HextechInteractiveCard("#0AC8B9")
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(16, 10, 16, 10)
+        cl.setSpacing(6)
+        title = QLabel("◈ 自定义 AI API（个人版 · 无登录 / 无积分 · 自动更新已禁用，防覆盖本地改动）")
+        title.setWordWrap(True)
+        title.setStyleSheet("border: none; background: transparent; color: #C8AA6E; font-weight: bold;")
+        cl.addWidget(title)
+
+        def _row(label_text: str, widget: QWidget, extra: QWidget | None = None) -> None:
+            row = QHBoxLayout()
+            row.setSpacing(6)
+            lbl = QLabel(label_text)
+            lbl.setMinimumWidth(118)
+            lbl.setStyleSheet("border: none; background: transparent; color: #C8AA6E;")
+            row.addWidget(lbl)
+            widget.setMinimumWidth(0)
+            widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            row.addWidget(widget, 1)
+            if extra is not None:
+                row.addWidget(extra)
+            cl.addLayout(row)
+
+        self.custom_ai_enabled_chk = QCheckBox("启用自定义 AI（选卡走快模型，开局/变阵/战报走强模型；失败自动切回本地评分）")
+        self.custom_ai_enabled_chk.setChecked(bool(cfg.enabled))
+        cl.addWidget(self.custom_ai_enabled_chk)
+
+        self.custom_ai_base_url_edit = QLineEdit(cfg.base_url)
+        self.custom_ai_base_url_edit.setPlaceholderText("https://api.example.com/v1（末尾带不带 / 或 /v1 均可）")
+        self.custom_ai_base_url_edit.setToolTip(cfg.base_url or "OpenAI 兼容 Base URL")
+        _row("Base URL：", self.custom_ai_base_url_edit)
+
+        self.custom_ai_key_edit = QLineEdit(cfg.api_key)
+        self.custom_ai_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.custom_ai_key_edit.setPlaceholderText("API Key（仅存 custom_ai_config.json，已加入 .gitignore）")
+        self.custom_ai_key_toggle_btn = QPushButton("显示")
+        self.custom_ai_key_toggle_btn.setFixedWidth(52)
+        self.custom_ai_key_toggle_btn.clicked.connect(self._toggle_custom_ai_key_visibility)
+        _row("API Key：", self.custom_ai_key_edit, self.custom_ai_key_toggle_btn)
+
+        self.custom_ai_fast_model_edit = QLineEdit(cfg.fast_model)
+        self.custom_ai_fast_model_edit.setPlaceholderText("快模型（海克斯三/四选一实时推荐）")
+        _row("快模型：", self.custom_ai_fast_model_edit)
+        self.custom_ai_smart_model_edit = QLineEdit(cfg.smart_model)
+        self.custom_ai_smart_model_edit.setPlaceholderText("强模型（阵容分析 / 出装重算 / 战报点评）")
+        _row("强模型：", self.custom_ai_smart_model_edit)
+
+        timeout_row = QHBoxLayout()
+        timeout_row.setSpacing(6)
+        t_lbl = QLabel("超时（秒）：")
+        t_lbl.setMinimumWidth(118)
+        t_lbl.setStyleSheet("border: none; background: transparent; color: #C8AA6E;")
+        timeout_row.addWidget(t_lbl)
+        self.custom_ai_timeout_pick_edit = QLineEdit(str(cfg.timeout_pick))
+        self.custom_ai_timeout_pick_edit.setPlaceholderText("选卡 5.0")
+        self.custom_ai_timeout_review_edit = QLineEdit(str(cfg.timeout_review))
+        self.custom_ai_timeout_review_edit.setPlaceholderText("复盘 25.0")
+        timeout_row.addWidget(QLabel("选卡"))
+        timeout_row.addWidget(self.custom_ai_timeout_pick_edit, 1)
+        timeout_row.addWidget(QLabel("复盘"))
+        timeout_row.addWidget(self.custom_ai_timeout_review_edit, 1)
+        cl.addLayout(timeout_row)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
+        self.custom_ai_test_btn = HextechActionButton("测试连接", variant="cyan", height=30)
+        self.custom_ai_test_btn.setMinimumWidth(110)
+        self.custom_ai_test_btn.clicked.connect(self._test_custom_ai_clicked)
+        btn_row.addWidget(self.custom_ai_test_btn)
+        hint = QLabel("默认尊重系统代理；报错显示真实 HTTP 状态码/异常原文，Key 自动脱敏。")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("border: none; background: transparent; color: #A09B8C; font-size: 11px;")
+        btn_row.addWidget(hint, 1)
+        cl.addLayout(btn_row)
+
+        self.custom_ai_status_lbl = QLabel("")
+        self.custom_ai_status_lbl.setWordWrap(True)
+        self.custom_ai_status_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.custom_ai_status_lbl.setStyleSheet("border: none; background: transparent; color: #0AC8B9; font-size: 11px;")
+        cl.addWidget(self.custom_ai_status_lbl)
+        return card
+
+    def _toggle_custom_ai_key_visibility(self) -> None:
+        if self.custom_ai_key_edit is None or self.custom_ai_key_toggle_btn is None:
+            return
+        if self.custom_ai_key_edit.echoMode() == QLineEdit.EchoMode.Password:
+            self.custom_ai_key_edit.setEchoMode(QLineEdit.EchoMode.Normal)
+            self.custom_ai_key_toggle_btn.setText("隐藏")
+        else:
+            self.custom_ai_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+            self.custom_ai_key_toggle_btn.setText("显示")
+
+    def _collect_custom_ai_cfg(self) -> CustomAiConfig | None:
+        if self.custom_ai_base_url_edit is None:
+            return self._custom_ai_cfg
+        try:
+            timeout_pick = float(self.custom_ai_timeout_pick_edit.text().strip() or "5.0")
+            timeout_review = float(self.custom_ai_timeout_review_edit.text().strip() or "25.0")
+            if timeout_pick <= 0 or timeout_review <= 0:
+                raise ValueError("超时必须为正数")
+        except ValueError as exc:
+            self.set_custom_ai_test_result(False, f"超时输入无效：{type(exc).__name__}: {exc}")
+            return None
+        cfg = CustomAiConfig(
+            enabled=bool(self.custom_ai_enabled_chk and self.custom_ai_enabled_chk.isChecked()),
+            base_url=self.custom_ai_base_url_edit.text().strip(),
+            api_key=self.custom_ai_key_edit.text().strip() if self.custom_ai_key_edit else "",
+            fast_model=self.custom_ai_fast_model_edit.text().strip() if self.custom_ai_fast_model_edit else "",
+            smart_model=self.custom_ai_smart_model_edit.text().strip() if self.custom_ai_smart_model_edit else "",
+            timeout_pick=timeout_pick,
+            timeout_review=timeout_review,
+        )
+        self._custom_ai_cfg = cfg
+        return cfg
+
+    def _test_custom_ai_clicked(self) -> None:
+        cfg = self._collect_custom_ai_cfg()
+        if cfg is None:
+            return
+        if self.custom_ai_test_btn is not None:
+            self.custom_ai_test_btn.setEnabled(False)
+            self.custom_ai_test_btn.setText("测试中…")
+        self.set_custom_ai_test_result(True, "⏳ 正在测试连接（max_tokens=64）…", keep_button_disabled=True)
+        if self._on_test_custom_ai is not None:
+            self._on_test_custom_ai(cfg)
+        else:
+            self.set_custom_ai_test_result(False, "测试回调未接线：on_test_custom_ai is None")
+
+    def set_custom_ai_test_result(self, ok: bool, message: str, *, keep_button_disabled: bool = False) -> None:
+        if self.custom_ai_status_lbl is not None:
+            color = "#09C269" if ok else "#F87171"
+            self.custom_ai_status_lbl.setStyleSheet(
+                f"border: none; background: transparent; color: {color}; font-size: 11px;"
+            )
+            self.custom_ai_status_lbl.setText(message)
+            self.custom_ai_status_lbl.setToolTip(message)
+        if self.custom_ai_test_btn is not None and not keep_button_disabled:
+            self.custom_ai_test_btn.setEnabled(True)
+            self.custom_ai_test_btn.setText("测试连接")
 
     def _build_settings_page(self) -> None:
         page = QWidget()
@@ -2605,6 +2769,7 @@ class LookupWindow(QWidget):
         save_row.addStretch(1)
         fl.addLayout(save_row)
         lay.addWidget(form_card)
+        lay.addWidget(self._build_custom_ai_card())
 
         diag_card = HextechInteractiveCard("#0397AB")
         dl = QVBoxLayout(diag_card)
@@ -2625,10 +2790,16 @@ class LookupWindow(QWidget):
         self.diag_text = QTextEdit()
         self.diag_text.setReadOnly(True)
         dl.addLayout(diag_hdr_row)
+        self.diag_text.setMinimumHeight(90)
         dl.addWidget(self.diag_text, 1)
         lay.addWidget(diag_card, 1)
 
-        self.pages.addWidget(page)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(page)
+        self.pages.addWidget(scroll)
 
     def update_hotkeys_display(self, hk: HotkeyConfig, occupied: dict[str, str] | None = None) -> None:
         """Dynamically sync all visible hotkey labels/tooltips after user saves custom bindings."""
@@ -2804,6 +2975,10 @@ class LookupWindow(QWidget):
         self.refresh_legacy_telemetry_notice()
         if self._on_save_settings:
             self._on_save_settings(cfg)
+        custom_cfg = self._collect_custom_ai_cfg()
+        if custom_cfg is not None and self._on_save_custom_ai is not None:
+            self._on_save_custom_ai(custom_cfg)
+            self.set_custom_ai_test_result(True, "✓ 自定义 AI 设置已保存到 custom_ai_config.json")
         self.test_gemini_btn.setEnabled(False)
         test_lbl = "自适应快速自检 low" if cfg.gemini_adaptive_thinking else cfg.gemini_thinking_level
         self.gemini_conn_status_lbl.setText(f"⏳ 正在通过 {cfg.proxy_url or '直连'} 验证 {cfg.gemini_model} ({test_lbl}) 并预热长连接...")

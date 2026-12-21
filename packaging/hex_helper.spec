@@ -20,6 +20,10 @@ datas = [
 ]
 if SEED_DIR.is_dir():
     datas.append((str(SEED_DIR), "bundled_seed"))
+# Personal edition docs only; custom_ai_config.json (API key) must NEVER be bundled.
+_PERSONAL_DOC = ROOT / "docs" / "custom-ai-personal.md"
+if _PERSONAL_DOC.is_file():
+    datas.append((str(_PERSONAL_DOC), "docs"))
 
 binaries = []
 hiddenimports = [
@@ -47,6 +51,8 @@ hiddenimports = [
     "certifi",
     "psutil",
     "hex_helper.edition",
+    "hex_helper.custom_ai_client",
+    "hex_helper.coach.gemini_coach",
     "hex_helper.cloud",
     "hex_helper.cloud.session_store",
     "hex_helper.cloud.client",
@@ -239,6 +245,8 @@ a.pure = [
 a.datas = [
     entry for entry in a.datas
     if not _is_forbidden_commercial_data(entry[0])
+    and "custom_ai_config.json" not in str(entry[0]).replace("\\", "/")
+    and "custom_ai_config.json" not in str(entry[1]).replace("\\", "/")
 ]
 
 pyz = PYZ(a.pure)

@@ -34,7 +34,7 @@ from hex_helper.data.item_exclusions import get_item_exclusion_db, normalize_exc
 from hex_helper.data.provider import AugmentInfo, DatasetDescriptor
 from hex_helper.data.special_builds import get_special_augment_db
 from hex_helper.data.store import DataStore
-from hex_helper.edition import is_commercial_edition
+from hex_helper.edition import commercial_gates_enabled
 from hex_helper.game.lobby_scout import LobbyScoutSnapshot, PlayerScoutCard
 from hex_helper.scoring.build_synergy import item_is_owned, normalize_item_id
 from hex_helper.scoring.destiny import DESTINY_AUGMENT_ID, rank_destiny_items
@@ -306,7 +306,7 @@ class EdgeBuildDrawer(QWidget):
         y_ratio: float = 0.14,
     ) -> None:
         super().__init__()
-        self._commercial = is_commercial_edition()
+        self._commercial = commercial_gates_enabled()
         self._on_select_augment = on_select_augment
         self._on_remove_augment = on_remove_augment
         self._on_replace_last_augment = on_replace_last_augment

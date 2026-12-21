@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from hex_helper.data.locale_pack import CLIENT_LOCALES, normalize_client_locale
-from hex_helper.edition import DEFAULT_CLOUD_API_BASE, is_commercial_edition
+from hex_helper.edition import DEFAULT_CLOUD_API_BASE, commercial_gates_enabled
 
 
 @dataclass
@@ -229,26 +229,26 @@ def mask_api_key(key: str) -> str:
 
 
 def _default_proxy_url() -> str:
-    return "" if is_commercial_edition() else "http://127.0.0.1:7900"
+    return "" if commercial_gates_enabled() else "http://127.0.0.1:7900"
 
 
 def _default_bridge_enabled() -> bool:
-    return not is_commercial_edition()
+    return not commercial_gates_enabled()
 
 
 def _default_coach_mode() -> str:
-    return "cloud" if is_commercial_edition() else "auto"
+    return "cloud" if commercial_gates_enabled() else "auto"
 
 
 def _default_coach_tier() -> str:
-    return "auto" if is_commercial_edition() else "a"
+    return "auto" if commercial_gates_enabled() else "a"
 
 
 def _default_cloud_api_base() -> str:
     env_url = os.environ.get("HEX_CLOUD_API_BASE", "").strip().rstrip("/")
     if env_url:
         return env_url
-    return DEFAULT_CLOUD_API_BASE if is_commercial_edition() else ""
+    return DEFAULT_CLOUD_API_BASE if commercial_gates_enabled() else ""
 
 
 @dataclass
@@ -313,7 +313,7 @@ class AppConfig:
 
     def resolved_gemini_api_key(self) -> str:
         """Return configured API key or fall back to GEMINI_API_KEY env var."""
-        if is_commercial_edition():
+        if commercial_gates_enabled():
             return ""
         return (self.gemini_api_key or "").strip() or os.environ.get("GEMINI_API_KEY", "").strip()
 
@@ -327,7 +327,7 @@ class AppConfig:
 
     def to_dict(self) -> dict:
         data = asdict(self)
-        if is_commercial_edition():
+        if commercial_gates_enabled():
             data["devlab_enabled"] = False
             data["devlab_roi_snapshots"] = False
             data["devlab_debug_log"] = False
@@ -442,7 +442,7 @@ class AppConfig:
         tier = str(cfg.coach_tier or default_tier).strip().lower()
         cfg.coach_tier = tier if tier in COACH_TIERS else default_tier
 
-        if is_commercial_edition():
+        if commercial_gates_enabled():
             cfg.proxy_url = ""
             cfg.bridge_enabled = False
             cfg.coach_mode = "off" if str(cfg.coach_mode) == "off" else "cloud"
