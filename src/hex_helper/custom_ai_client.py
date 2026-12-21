@@ -20,6 +20,7 @@ from pathlib import Path
 import re
 import sys
 import time
+import urllib.parse
 import urllib.request
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -281,6 +282,42 @@ class CustomAiResult:
         return asdict(self)
 
 
+def _normalize_proxy_value(value: str) -> str:
+    """Normalize one proxy value to a valid http(s) URL, or "" if unusable.
+
+    Windows registry ProxyServer values seen in the wild include
+    "127.0.0.1:7890", "http=127.0.0.1:7890;https=127.0.0.1:7890" and
+    "socks=127.0.0.1:7890". Passing the raw string to httpx raises
+    InvalidURL (e.g. "Invalid port ':1'"), so parse and validate here.
+    """
+    raw = str(value or "").strip().strip(";")
+    if not raw:
+        return ""
+    if ";" in raw or ("=" in raw and "://" not in raw):
+        entries: dict[str, str] = {}
+        for part in raw.split(";"):
+            if "=" in part:
+                k, _, v = part.partition("=")
+                entries[k.strip().lower()] = v.strip()
+            elif part.strip():
+                entries.setdefault("https", part.strip())
+        raw = entries.get("https") or entries.get("http") or ""
+        if not raw:
+            return ""
+    if "://" not in raw:
+        raw = f"http://{raw}"
+    try:
+        parsed = urllib.parse.urlparse(raw)
+        port = parsed.port  # raises ValueError on a malformed port
+    except ValueError:
+        return ""
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return ""
+    if port is not None and not (1 <= port <= 65535):
+        return ""
+    return raw
+
+
 def _system_proxy_url() -> str:
     """Windows system proxy (registry) / env proxy, via urllib.getproxies().
 
@@ -294,9 +331,9 @@ def _system_proxy_url() -> str:
         logger.debug("getproxies failed: %s", exc)
         return ""
     for scheme in ("https", "http", "all"):
-        value = str(proxies.get(scheme) or "").strip()
-        if value:
-            return value if "://" in value else f"http://{value}"
+        normalized = _normalize_proxy_value(str(proxies.get(scheme) or ""))
+        if normalized:
+            return normalized
     return ""
 
 
@@ -326,8 +363,17 @@ def _post_chat(
         headers["Authorization"] = f"Bearer {cfg.api_key.strip()}"
     payload = {"model": model, "messages": messages, "max_tokens": int(max_tokens), "stream": False}
     t0 = time.monotonic()
-    with _make_client(timeout, proxy_url, transport) as client:
-        resp = client.post(url, json=payload, headers=headers)
+    try:
+        with _make_client(timeout, proxy_url, transport) as client:
+            resp = client.post(url, json=payload, headers=headers)
+    except (httpx.InvalidURL, httpx.ProxyError) as exc:
+        if transport is not None or proxy_url:
+            raise
+        # System proxy value was unusable/refused: retry once direct rather
+        # than reporting a misleading connection failure.
+        logger.warning("custom AI proxy failed (%s: %s); retrying direct", type(exc).__name__, exc)
+        with httpx.Client(timeout=timeout, trust_env=False, follow_redirects=True) as client:
+            resp = client.post(url, json=payload, headers=headers)
     return resp, int((time.monotonic() - t0) * 1000)
 
 

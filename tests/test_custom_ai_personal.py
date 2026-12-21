@@ -275,3 +275,18 @@ def test_connection_timeout_not_capped_by_pick_timeout(monkeypatch):
     result = check_connection(_cfg(timeout_pick=5.0))
     assert result.ok
     assert seen["timeout"] >= 30.0
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("127.0.0.1:7890", "http://127.0.0.1:7890"),
+        ("http://127.0.0.1:7890", "http://127.0.0.1:7890"),
+        ("http=127.0.0.1:7890;https=127.0.0.1:7891", "http://127.0.0.1:7891"),
+        ("socks=127.0.0.1:7890", ""),
+        ("http://127.0.0.1:notaport", ""),
+        ("", ""),
+    ],
+)
+def test_normalize_proxy_value(raw, expected):
+    assert custom_ai_client._normalize_proxy_value(raw) == expected

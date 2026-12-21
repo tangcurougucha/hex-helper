@@ -7,7 +7,7 @@ on:
     inputs:
       version:
         description: "Version string for artifact names"
-        default: "1.5.8-personal"
+        default: "1.5.9-personal"
         required: true
 
 jobs:
