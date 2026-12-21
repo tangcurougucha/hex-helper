@@ -24,6 +24,8 @@ jobs:
           python -m pip install . pyinstaller pytest
       - name: Run personal-edition tests
         run: python -m pytest tests/test_custom_ai_personal.py tests/test_config.py tests/test_scoring.py -q
+      - name: Sync dataset/static seed cache
+        run: python scripts/sync_seed_cache.py
       - name: Build portable zip + setup exe (dev edition = personal gates off)
         run: >-
           python scripts/build_windows_release.py
