@@ -290,3 +290,16 @@ def test_connection_timeout_not_capped_by_pick_timeout(monkeypatch):
 )
 def test_normalize_proxy_value(raw, expected):
     assert custom_ai_client._normalize_proxy_value(raw) == expected
+
+
+def test_no_zstd_accept_encoding():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["accept_encoding"] = request.headers.get("accept-encoding", "")
+        return httpx.Response(200, json={"choices": [{"message": {"content": "{}"}}]})
+
+    result = check_connection(_cfg(), transport=_transport(handler))
+    assert result.ok
+    assert "zstd" not in seen["accept_encoding"]
+    assert "gzip" in seen["accept_encoding"]

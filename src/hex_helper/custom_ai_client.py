@@ -358,7 +358,10 @@ def _post_chat(
     transport: Any | None,
 ) -> tuple[httpx.Response, int]:
     url = chat_completions_url(cfg.base_url)
-    headers = {"Content-Type": "application/json"}
+    # Only advertise gzip/deflate: some relays answer with zstd when offered,
+    # and the frozen build's bundled zstandard module is broken
+    # (AttributeError: module 'zstandard' has no attribute 'ZstdDecompressor').
+    headers = {"Content-Type": "application/json", "Accept-Encoding": "gzip, deflate"}
     if cfg.api_key.strip():
         headers["Authorization"] = f"Bearer {cfg.api_key.strip()}"
     payload = {"model": model, "messages": messages, "max_tokens": int(max_tokens), "stream": False}
